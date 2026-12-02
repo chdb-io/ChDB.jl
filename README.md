@@ -51,6 +51,12 @@ close(session)
 
 `Session()` without a path uses a temporary directory that `close` deletes.
 
+chDB keeps one data path per process. Several sessions may share it, but a session on another
+path opens only after every session on the current one is closed, including the default session
+(`ChDB.close_default_session()` closes it). Closing the last session stops the engine. It starts
+again with the next session, but opening and closing sessions repeatedly is slow, and on macOS it
+can crash the process, so keep one open while you work.
+
 ## Tables and data frames
 
 `DBInterface.execute(session, sql)` returns the result as a [Tables.jl](https://github.com/JuliaData/Tables.jl)
@@ -72,12 +78,6 @@ The engine writes the result as Arrow data, which Arrow.jl reads. Each column ge
 - UUID becomes `UUID`, and IPv4 and IPv6 become `Sockets.IPv4` and `Sockets.IPv6`.
 - Arrays, tuples and maps become vectors, named tuples and `Dict`s.
 - `Nullable` columns allow `missing`.
-
-chDB keeps one data path per process. Several sessions may share it, but a session on another
-path opens only after every session on the current one is closed, including the default session
-(`ChDB.close_default_session()` closes it). Closing the last session stops the engine. It starts
-again with the next session, but opening and closing sessions repeatedly is slow, and on macOS it
-can crash the process, so keep one open while you work.
 
 ## Development
 
