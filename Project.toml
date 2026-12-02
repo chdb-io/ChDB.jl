@@ -1,0 +1,19 @@
+name = "ChDB"
+uuid = "4a610637-49bb-44d2-9120-ad3876b84e10"
+authors = ["chDB authors <auxten@clickhouse.com>"]
+version = "0.1.0"
+
+[deps]
+LazyArtifacts = "4af54fe1-eca0-43a8-85a7-787d91b784e3"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+
+[compat]
+LazyArtifacts = "1"
+Libdl = "1"
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
