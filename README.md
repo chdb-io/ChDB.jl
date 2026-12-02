@@ -51,6 +51,28 @@ close(session)
 
 `Session()` without a path uses a temporary directory that `close` deletes.
 
+## Tables and data frames
+
+`DBInterface.execute(session, sql)` returns the result as a [Tables.jl](https://github.com/JuliaData/Tables.jl)
+table, so any Tables.jl sink takes it:
+
+```julia
+using ChDB, DBInterface, DataFrames
+
+session = ChDB.default_session()
+df = DataFrame(DBInterface.execute(session, "SELECT number, toString(number) AS s, now() AS t FROM numbers(3)"))
+```
+
+The engine writes the result as Arrow data, which Arrow.jl reads. Each column gets a Julia type:
+
+- Integers keep their type; Int256 and UInt256 become `BigInt`.
+- Floats keep their type, and decimals become `Float64`.
+- String, FixedString and Enum values become `String`; an Enum value becomes its label.
+- Date becomes `Date`. DateTime and DateTime64 become `DateTime` in UTC, to the millisecond.
+- UUID becomes `UUID`, and IPv4 and IPv6 become `Sockets.IPv4` and `Sockets.IPv6`.
+- Arrays, tuples and maps become vectors, named tuples and `Dict`s.
+- `Nullable` columns allow `missing`.
+
 chDB keeps one data path per process. Several sessions may share it, but a session on another
 path opens only after every session on the current one is closed, including the default session
 (`ChDB.close_default_session()` closes it). Closing the last session stops the engine. It starts

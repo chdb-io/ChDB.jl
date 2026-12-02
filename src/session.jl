@@ -140,6 +140,16 @@ Without a session, the query runs in the default in-memory session. A failed
 query throws a [`ChDBError`](@ref).
 """
 function query(s::Session, sql::AbstractString; format::AbstractString = "CSV")
+    return run_query(s, sql, format) do e, result
+        buffer = ccall(e.result_buffer, Ptr{UInt8}, (Ptr{Cvoid},), result)
+        length = ccall(e.result_length, Csize_t, (Ptr{Cvoid},), result)
+        buffer == C_NULL ? "" : unsafe_string(buffer, length)
+    end
+end
+
+# Runs sql and hands the successful chDB result to f(engine, result), which must
+# copy what it needs: the result is destroyed when f returns.
+function run_query(f, s::Session, sql::AbstractString, format::AbstractString)
     e = engine()
     sql = String(sql)
     format = String(format)
@@ -152,9 +162,7 @@ function query(s::Session, sql::AbstractString; format::AbstractString = "CSV")
         try
             error = ccall(e.result_error, Cstring, (Ptr{Cvoid},), result)
             error == C_NULL || throw(ChDBError(unsafe_string(error)))
-            buffer = ccall(e.result_buffer, Ptr{UInt8}, (Ptr{Cvoid},), result)
-            length = ccall(e.result_length, Csize_t, (Ptr{Cvoid},), result)
-            return buffer == C_NULL ? "" : unsafe_string(buffer, length)
+            f(e, result)
         finally
             ccall(e.destroy_query_result, Cvoid, (Ptr{Cvoid},), result)
         end
