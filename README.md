@@ -79,6 +79,10 @@ The engine writes the result as Arrow data, which Arrow.jl reads. Each column ge
 - Arrays, tuples and maps become vectors, named tuples and `Dict`s.
 - `Nullable` columns allow `missing`.
 
+Sessions turn off ClickHouse's Arrow output compression (`output_format_arrow_compression_method`), since
+compressing data that stays in the process only costs time and memory. `query(sql; format = "ArrowStream")`
+therefore returns uncompressed Arrow too; `SET` the setting on a session to change it.
+
 ## Development
 
 ```sh
