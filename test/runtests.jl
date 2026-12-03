@@ -155,11 +155,43 @@ using UUIDs
         close(other)
         close(s)
 
+        # A garbage-collected temporary session's directory goes with the next session.
+        s = Session()
+        dir = s.path
+        finalize(s)  # what the garbage collector does
+        @test !isopen(s)
+        @test isdir(dir)
+        s = Session()
+        @test !isdir(dir)
+        close(s)
+
         # The default session is in memory, and is a new one after closing.
         query("CREATE TABLE IF NOT EXISTS default_t (x UInt8) ENGINE = Memory")
         query("INSERT INTO default_t VALUES (1)")
         @test query("SELECT count() FROM default_t") == "1\n"
         ChDB.close_default_session()
         @test_throws ChDBError query("SELECT count() FROM default_t")
+    end
+
+    @testset "exit" begin
+        # Julia runs atexit hooks last in, first out, so a hook registered before
+        # the engine loaded runs after ChDB's, which has closed every connection.
+        # Its query must get an error, not a freed connection.
+        code = """
+            using ChDB
+            const S = Ref{Any}(nothing)
+            atexit() do
+                try
+                    query(S[], "SELECT 1")
+                    println("no error")
+                catch e
+                    println(e isa ChDBError ? e.msg : "unexpected: " * sprint(showerror, e))
+                end
+            end
+            S[] = ChDB.default_session()
+            query(S[], "SELECT 1")
+            """
+        out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`, String)
+        @test occursin("the session is closed", out)
     end
 end
