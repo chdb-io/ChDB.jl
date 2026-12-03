@@ -85,16 +85,39 @@ end
 # Open connections, with the temporary directory each one owns, so that they
 # can all be closed when Julia exits.
 const OPEN_CONNECTIONS = Dict{Ptr{Cvoid}, Union{String, Nothing}}()
+# Temporary directories of sessions the garbage collector closed. A finalizer
+# leaves file system work to the next Session, close or the exit hook.
+const ORPHANED_DIRECTORIES = String[]
 const OPEN_LOCK = Threads.SpinLock()
+# Set by the exit hook: the engine is stopped for the rest of the process.
+const STOPPED = Ref(false)
 
 function shutdown()
     e = ENGINE[]
     e === nothing && return
-    open = lock(() -> collect(pairs(OPEN_CONNECTIONS)), OPEN_LOCK)
+    open = lock(OPEN_LOCK) do
+        STOPPED[] = true
+        collect(pairs(OPEN_CONNECTIONS))
+    end
     for (conn, temporary) in open
         close_connection(conn) && temporary !== nothing && rm(temporary; recursive = true, force = true)
     end
+    remove_orphaned_directories()
     e.shutdown == C_NULL || ccall(e.shutdown, Cint, ())
+    return
+end
+
+# A Session's connection is also closed when the exit hook closes them all, so
+# whether it is open is decided here rather than by the Session.
+is_open_connection(conn::Ptr{Cvoid}) = conn != C_NULL && lock(() -> haskey(OPEN_CONNECTIONS, conn), OPEN_LOCK)
+
+function remove_orphaned_directories()
+    directories = lock(OPEN_LOCK) do
+        found = copy(ORPHANED_DIRECTORIES)
+        empty!(ORPHANED_DIRECTORIES)
+        found
+    end
+    foreach(dir -> rm(dir; recursive = true, force = true), directories)
     return
 end
 

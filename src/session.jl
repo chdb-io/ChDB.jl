@@ -37,6 +37,7 @@ mutable struct Session
 end
 
 function Session(path::Union{AbstractString, Nothing} = nothing)
+    remove_orphaned_directories()
     temporary = path === nothing
     dir = temporary ? mktempdir(; prefix = "chdb-jl-", cleanup = false) : abspath(mkpath(path))
     try
@@ -49,6 +50,7 @@ end
 
 function connect(dir::Union{String, Nothing}, temporary::Bool)
     e = engine()
+    STOPPED[] && throw(ChDBError("the chDB engine has been shut down"))
     argv = dir === nothing ? ["clickhouse"] : ["clickhouse", "--path=$dir"]
     conn = ccall(e.connect, Ptr{Cvoid}, (Cint, Ptr{Cstring}), length(argv), argv)
     if conn == C_NULL || unsafe_load(Ptr{Ptr{Cvoid}}(conn)) == C_NULL
@@ -63,7 +65,7 @@ function Base.show(io::IO, s::Session)
     print(io, "ChDB.Session(", where, s.temporary ? ", temporary" : "", isopen(s) ? "" : ", closed", ")")
 end
 
-Base.isopen(s::Session) = s.conn != C_NULL
+Base.isopen(s::Session) = is_open_connection(s.conn)
 
 """
     close(session::Session)
@@ -79,16 +81,19 @@ function Base.close(s::Session)
         close_connection(conn)
         s.temporary && rm(s.path; recursive = true, force = true)
     end
+    remove_orphaned_directories()
     return
 end
 
 # A finalizer must not block or switch tasks: it only closes the connection, and
-# leaves a temporary directory for the exit hook.
+# queues a temporary directory for removal.
 function finalize_session(s::Session)
     if s.conn != C_NULL
         conn = s.conn
         s.conn = C_NULL
-        close_connection(conn)
+        if close_connection(conn) && s.temporary
+            lock(() -> push!(ORPHANED_DIRECTORIES, s.path), OPEN_LOCK)
+        end
     end
     return
 end
@@ -144,7 +149,7 @@ function query(s::Session, sql::AbstractString; format::AbstractString = "CSV")
     sql = String(sql)
     format = String(format)
     return lock(s.lock) do
-        s.conn == C_NULL && throw(ChDBError("the session is closed"))
+        is_open_connection(s.conn) || throw(ChDBError("the session is closed"))
         conn = unsafe_load(Ptr{Ptr{Cvoid}}(s.conn))
         result = ccall(e.query_n, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
             conn, sql, sizeof(sql), format, sizeof(format))
