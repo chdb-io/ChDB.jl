@@ -51,7 +51,10 @@ end
 function connect(dir::Union{String, Nothing}, temporary::Bool)
     e = engine()
     STOPPED[] && throw(ChDBError("the chDB engine has been shut down"))
-    argv = dir === nothing ? ["clickhouse"] : ["clickhouse", "--path=$dir"]
+    # Results reach Julia within the process, so Arrow output (DBInterface.execute
+    # reads ArrowStream) is not compressed: lz4 only costs time and memory here.
+    argv = ["clickhouse", "--output_format_arrow_compression_method=none"]
+    dir === nothing || push!(argv, "--path=$dir")
     conn = ccall(e.connect, Ptr{Cvoid}, (Cint, Ptr{Cstring}), length(argv), argv)
     if conn == C_NULL || unsafe_load(Ptr{Ptr{Cvoid}}(conn)) == C_NULL
         throw(ChDBError("cannot open a chDB connection. chDB uses one data path per process: close every session on another path, including the default one, first"))

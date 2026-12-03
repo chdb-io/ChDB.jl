@@ -105,6 +105,9 @@ using UUIDs
         df = DataFrame(DBInterface.execute(session, "SELECT number, toString(number) AS s FROM numbers(3) WHERE 0"))
         @test nrow(df) == 0 && names(df) == ["number", "s"]
 
+        # Arrow output is not compressed within the process.
+        @test query(session, "SELECT getSetting('output_format_arrow_compression_method')"; format = "TSV") == "none\n"
+
         @test_throws ChDBError DBInterface.execute(session, "SELEC 1")
         @test_throws ArgumentError DBInterface.execute(session, "SELECT 1", [1])
 
