@@ -57,6 +57,32 @@ path opens only after every session on the current one is closed, including the 
 again with the next session, but opening and closing sessions repeatedly is slow, and on macOS it
 can crash the process, so keep one open while you work.
 
+## Tables and data frames
+
+`DBInterface.execute(session, sql)` returns the result as a [Tables.jl](https://github.com/JuliaData/Tables.jl)
+table, so any Tables.jl sink takes it:
+
+```julia
+using ChDB, DBInterface, DataFrames
+
+session = ChDB.default_session()
+df = DataFrame(DBInterface.execute(session, "SELECT number, toString(number) AS s, now() AS t FROM numbers(3)"))
+```
+
+The engine writes the result as Arrow data, which Arrow.jl reads. Each column gets a Julia type:
+
+- Integers keep their type; Int256 and UInt256 become `BigInt`.
+- Floats keep their type, and decimals become `Float64`.
+- String, FixedString and Enum values become `String`; an Enum value becomes its label.
+- Date becomes `Date`. DateTime and DateTime64 become `DateTime` in UTC, to the millisecond.
+- UUID becomes `UUID`, and IPv4 and IPv6 become `Sockets.IPv4` and `Sockets.IPv6`.
+- Arrays, tuples and maps become vectors, named tuples and `Dict`s.
+- `Nullable` columns allow `missing`.
+
+Sessions turn off ClickHouse's Arrow output compression (`output_format_arrow_compression_method`), since
+compressing data that stays in the process only costs time and memory. `query(sql; format = "ArrowStream")`
+therefore returns uncompressed Arrow too; `SET` the setting on a session to change it.
+
 ## Development
 
 ```sh

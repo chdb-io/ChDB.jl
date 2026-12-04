@@ -12,6 +12,8 @@ struct Engine
     result_error::Ptr{Cvoid}
     destroy_query_result::Ptr{Cvoid}
     # C_NULL on engines that predate them.
+    result_column_count::Ptr{Cvoid}
+    result_column_type::Ptr{Cvoid}
     version::Ptr{Cvoid}
     shutdown::Ptr{Cvoid}
 end
@@ -57,6 +59,8 @@ function load_engine(path)
         required(:chdb_result_length),
         required(:chdb_result_error),
         required(:chdb_destroy_query_result),
+        optional(:chdb_result_column_count),
+        optional(:chdb_result_column_type),
         optional(:chdb_version),
         optional(:chdb_shutdown),
     )
