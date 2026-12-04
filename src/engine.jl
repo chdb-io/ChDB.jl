@@ -1,0 +1,133 @@
+# Loading libchdb. The library is opened at the first query rather than at
+# `using ChDB`, so loading the package does not download the engine.
+
+# The entry points of chDB's C ABI (chdb.h in chdb-core) this package calls.
+struct Engine
+    handle::Ptr{Cvoid}
+    connect::Ptr{Cvoid}
+    close_conn::Ptr{Cvoid}
+    query_n::Ptr{Cvoid}
+    result_buffer::Ptr{Cvoid}
+    result_length::Ptr{Cvoid}
+    result_error::Ptr{Cvoid}
+    destroy_query_result::Ptr{Cvoid}
+    # C_NULL on engines that predate them.
+    version::Ptr{Cvoid}
+    shutdown::Ptr{Cvoid}
+end
+
+const ENGINE = Ref{Union{Engine, Nothing}}(nothing)
+const ENGINE_LOCK = ReentrantLock()
+
+"""
+    ChDB.libchdb_path()
+
+The engine library ChDB loads: the one the environment variable `CHDB_LIB_PATH`
+names (the file, or a directory with `libchdb.so` in it), else the `libchdb`
+artifact for this platform, which is downloaded the first time it is needed.
+"""
+function libchdb_path()
+    path = get(ENV, "CHDB_LIB_PATH", "")
+    if isempty(path)
+        return joinpath(artifact"libchdb", "libchdb.so")
+    end
+    file = isdir(path) ? joinpath(path, "libchdb.so") : path
+    isfile(file) || throw(ArgumentError("CHDB_LIB_PATH is set to $path, which is not a libchdb.so or a directory with one"))
+    return abspath(file)
+end
+
+function engine()
+    e = ENGINE[]
+    e === nothing || return e
+    return lock(ENGINE_LOCK) do
+        something(ENGINE[], load_engine(libchdb_path()))
+    end
+end
+
+function load_engine(path)
+    handle = Libdl.dlopen(path, Libdl.RTLD_NOW | Libdl.RTLD_LOCAL)
+    required(name) = Libdl.dlsym(handle, name)
+    optional(name) = something(Libdl.dlsym(handle, name; throw_error = false), C_NULL)
+    e = Engine(
+        handle,
+        required(:chdb_connect),
+        required(:chdb_close_conn),
+        required(:chdb_query_n),
+        required(:chdb_result_buffer),
+        required(:chdb_result_length),
+        required(:chdb_result_error),
+        required(:chdb_destroy_query_result),
+        optional(:chdb_version),
+        optional(:chdb_shutdown),
+    )
+    # Julia uses SIGSEGV for GC safepoints and handles SIGINT itself: keep chDB
+    # from installing its own handlers over them.
+    set_signal_handlers = optional(:chdb_set_signal_handlers_enabled)
+    set_signal_handlers == C_NULL || ccall(set_signal_handlers, Cvoid, (Cint,), 0)
+    ENGINE[] = e
+    # Close every connection and stop the engine's threads before Julia exits,
+    # so that none of them runs while the process tears down.
+    atexit(shutdown)
+    return e
+end
+
+"""
+    ChDB.version()
+
+The version of the chDB engine, loading it first if needed.
+"""
+function version()
+    e = engine()
+    e.version == C_NULL && return missing
+    return unsafe_string(ccall(e.version, Cstring, ()))
+end
+
+# Open connections, with the temporary directory each one owns, so that they
+# can all be closed when Julia exits.
+const OPEN_CONNECTIONS = Dict{Ptr{Cvoid}, Union{String, Nothing}}()
+# Temporary directories of sessions the garbage collector closed. A finalizer
+# leaves file system work to the next Session, close or the exit hook.
+const ORPHANED_DIRECTORIES = String[]
+const OPEN_LOCK = Threads.SpinLock()
+# Set by the exit hook: the engine is stopped for the rest of the process.
+const STOPPED = Ref(false)
+
+function shutdown()
+    e = ENGINE[]
+    e === nothing && return
+    open = lock(OPEN_LOCK) do
+        STOPPED[] = true
+        collect(pairs(OPEN_CONNECTIONS))
+    end
+    for (conn, temporary) in open
+        close_connection(conn) && temporary !== nothing && rm(temporary; recursive = true, force = true)
+    end
+    remove_orphaned_directories()
+    e.shutdown == C_NULL || ccall(e.shutdown, Cint, ())
+    return
+end
+
+# A Session's connection is also closed when the exit hook closes them all, so
+# whether it is open is decided here rather than by the Session.
+is_open_connection(conn::Ptr{Cvoid}) = conn != C_NULL && lock(() -> haskey(OPEN_CONNECTIONS, conn), OPEN_LOCK)
+
+function remove_orphaned_directories()
+    directories = lock(OPEN_LOCK) do
+        found = copy(ORPHANED_DIRECTORIES)
+        empty!(ORPHANED_DIRECTORIES)
+        found
+    end
+    foreach(dir -> rm(dir; recursive = true, force = true), directories)
+    return
+end
+
+# Closes a connection unless it was closed already; true if this call closed it.
+function close_connection(conn::Ptr{Cvoid})
+    owned = lock(OPEN_LOCK) do
+        haskey(OPEN_CONNECTIONS, conn) || return false
+        delete!(OPEN_CONNECTIONS, conn)
+        return true
+    end
+    owned && ccall(engine().close_conn, Cvoid, (Ptr{Cvoid},), conn)
+    return owned
+end
