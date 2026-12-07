@@ -1,11 +1,16 @@
+using CategoricalArrays
 using ChDB
 using DataFrames
 using Dates
 using DBInterface
+using PooledArrays
 using Sockets
 using Tables
 using Test
 using UUIDs
+
+# Registers a table that nothing but ChDB's copy of it outlives.
+@noinline register_zeros(name, n) = ChDB.register(name, DataFrame(x = zeros(n)))
 
 @testset "ChDB" begin
     @testset "engine" begin
@@ -119,6 +124,90 @@ using UUIDs
         @test !isopen(s)
     end
 
+    @testset "register" begin
+        session = ChDB.default_session()
+        rows(sql) = DataFrame(DBInterface.execute(session, sql))
+        df = DataFrame(i = [1, missing, 3], f = [1.5, 2.5, -0.0], b = [true, missing, false], u8 = UInt8[1, 2, 255],
+            s = ["a", missing, "café 中文"], d = [Date(2024, 3, 1), missing, Date(1900, 1, 1)],
+            t = [DateTime(2024, 1, 2, 3, 4, 5, 678), missing, DateTime(1970)],
+            p = PooledArray(["x", "y", "x"]), c = categorical(["u", missing, "v"]), n = [missing, missing, missing])
+        ChDB.register("reg_types", df)
+        described = split(query(session, "DESCRIBE arrowstream('reg_types')"; format = "TSVRaw"), '\n'; keepempty = false)
+        types = [join(split(line, '\t')[1:2], '\t') for line in described]
+        @test types == ["i\tNullable(Int64)", "f\tFloat64", "b\tNullable(Bool)", "u8\tUInt8", "s\tNullable(String)",
+            "d\tNullable(Date32)", "t\tNullable(DateTime64(3, 'UTC'))", "p\tLowCardinality(String)",
+            "c\tLowCardinality(Nullable(String))", "n\tNullable(Nothing)"]
+        out = rows("SELECT * EXCEPT n FROM arrowstream('reg_types')")
+        for name in ["i", "f", "b", "u8", "s", "d", "t"]
+            @test isequal(out[!, name], df[!, name])
+        end
+        @test out.p == ["x", "y", "x"]
+        @test isequal(out.c, ["u", missing, "v"])
+        @test query(session, "SELECT countIf(n IS NULL) FROM arrowstream('reg_types')") == "3\n"
+
+        # Queries read a registered table any number of times, also twice in one query.
+        @test query(session, "SELECT sum(u8) FROM arrowstream('reg_types')") == "258\n"
+        @test query(session, "SELECT sum(u8) FROM arrowstream('reg_types')") == "258\n"
+        @test query(session, "SELECT count() FROM arrowstream('reg_types') AS a JOIN arrowstream('reg_types') AS b ON a.u8 = b.u8") == "3\n"
+
+        # The table is copied when it is registered.
+        df.u8[1] = 100
+        @test query(session, "SELECT sum(u8) FROM arrowstream('reg_types')") == "258\n"
+        ChDB.unregister("reg_types")
+        @test_throws ChDBError query(session, "SELECT * FROM arrowstream('reg_types')")
+        ChDB.unregister("reg_types")  # not registered: nothing to do
+
+        # Several batches, row tables and an empty table.
+        ChDB.register("reg_big", DataFrame(x = 1:2_500_000, s = string.(1:2_500_000)))
+        @test query(session, "SELECT count(), sum(x), max(length(s)) FROM arrowstream('reg_big')") == "2500000,3125001250000,7\n"
+        ChDB.register(session, "reg_rows", [(a = 1, b = "x"), (a = 2, b = "y")])
+        @test query(session, "SELECT sum(a), max(b) FROM arrowstream('reg_rows')") == "3,\"y\"\n"
+        ChDB.register("reg_empty", DataFrame(x = Int[], s = String[]))
+        @test query(session, "SELECT count() FROM arrowstream('reg_empty')") == "0\n"
+        foreach(ChDB.unregister, ["reg_big", "reg_rows", "reg_empty"])
+
+        # Names, overwrite and invalid tables.
+        ChDB.register("reg_name", DataFrame(x = [1]))
+        @test_throws ChDBError ChDB.register("reg_name", DataFrame(x = [2]))
+        ChDB.register("reg_name", DataFrame(x = [3]); overwrite = true)
+        @test query(session, "SELECT x FROM arrowstream('reg_name')") == "3\n"
+        ChDB.unregister("reg_name")
+        @test_throws ArgumentError ChDB.register("reg_bad", DataFrame(z = [1 + 2im]))
+        @test_throws ArgumentError ChDB.register("reg_bad", DataFrame())
+        @test_throws ArgumentError ChDB.register("reg_bad", 42)
+
+        # The copy is freed once the name is unregistered and chDB says nothing reads it.
+        live() = (GC.gc(); Base.gc_live_bytes())
+        sleep(0.1)  # let the tables unregistered above go first
+        before = live()
+        register_zeros("reg_memory", 25_000_000)
+        @test live() > before + 150_000_000
+        ChDB.unregister("reg_memory")
+        @test timedwait(() -> live() < before + 75_000_000, 30; pollint = 0.1) == :ok
+    end
+
+    @testset "register and close" begin
+        ChDB.close_default_session()
+        dir = mktempdir()
+        s = Session(dir)
+        other = Session(dir)
+        ChDB.register(s, "reg_a", DataFrame(x = [1]))
+        ChDB.register(s, "reg_b", DataFrame(x = [2]))
+        # Names are shared by the sessions in the process.
+        @test query(other, "SELECT x FROM arrowstream('reg_a')") == "1\n"
+        ChDB.unregister(other, "reg_b")
+        ChDB.register(other, "reg_b", DataFrame(x = [3]))
+        # Closing a session unregisters what was registered through it, and only that.
+        close(s)
+        @test_throws ChDBError query(other, "SELECT x FROM arrowstream('reg_a')")
+        @test query(other, "SELECT x FROM arrowstream('reg_b')") == "3\n"
+        @test_throws ChDBError ChDB.register(s, "reg_c", DataFrame(x = [1]))
+        finalize(other)  # what the garbage collector does
+        s = Session(dir)
+        @test_throws ChDBError query(s, "SELECT x FROM arrowstream('reg_b')")
+        close(s)
+    end
+
     @testset "sessions" begin
         # chDB serves one data path per process: free the default in-memory one.
         ChDB.close_default_session()
@@ -196,5 +285,13 @@ using UUIDs
             """
         out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`, String)
         @test occursin("the session is closed", out)
+
+        # Exiting with a table still registered.
+        code = """
+            using ChDB, DataFrames
+            ChDB.register("left", DataFrame(x = 1:10))
+            print(query("SELECT sum(x) FROM arrowstream('left')"))
+            """
+        @test read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`, String) == "55\n"
     end
 end

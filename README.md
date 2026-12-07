@@ -83,6 +83,26 @@ Sessions turn off ClickHouse's Arrow output compression (`output_format_arrow_co
 compressing data that stays in the process only costs time and memory. `query(sql; format = "ArrowStream")`
 therefore returns uncompressed Arrow too; `SET` the setting on a session to change it.
 
+## Query tables and data frames
+
+`ChDB.register` makes a Tables.jl table, such as a `DataFrame`, queryable as `arrowstream('name')`, and
+`ChDB.unregister` drops the name:
+
+```julia
+using ChDB, DBInterface, DataFrames
+
+ChDB.register("cars", DataFrame(cyl = [4, 6, 4], mpg = [30.0, 20.0, 28.0]))
+DataFrame(DBInterface.execute(ChDB.default_session(), "SELECT cyl, avg(mpg) AS mpg FROM arrowstream('cars') GROUP BY cyl"))
+ChDB.unregister("cars")
+```
+
+The table is copied to Arrow once, when it is registered, in batches of a million rows that queries read in
+parallel. A query may read it any number of times. Integers, floats and `Bool` keep their type, strings become
+String, pooled and categorical strings `LowCardinality(String)`, `Date` Date32 and `DateTime`
+`DateTime64(3, 'UTC')`. Columns that allow `missing` become `Nullable`. Registered names are shared by every
+session in the process, and closing the session a name was registered through unregisters it. This needs chDB
+26.11.2-rc.4 or later.
+
 ## Development
 
 ```sh

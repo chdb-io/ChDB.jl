@@ -16,6 +16,8 @@ struct Engine
     result_column_type::Ptr{Cvoid}
     version::Ptr{Cvoid}
     shutdown::Ptr{Cvoid}
+    arrow_register_table::Ptr{Cvoid}
+    arrow_unregister_table::Ptr{Cvoid}
 end
 
 const ENGINE = Ref{Union{Engine, Nothing}}(nothing)
@@ -63,6 +65,8 @@ function load_engine(path)
         optional(:chdb_result_column_type),
         optional(:chdb_version),
         optional(:chdb_shutdown),
+        optional(:chdb_arrow_register_table),
+        optional(:chdb_arrow_unregister_table),
     )
     # Julia uses SIGSEGV for GC safepoints and handles SIGINT itself: keep chDB
     # from installing its own handlers over them.
@@ -127,11 +131,13 @@ end
 
 # Closes a connection unless it was closed already; true if this call closed it.
 function close_connection(conn::Ptr{Cvoid})
+    e = engine()
     owned = lock(OPEN_LOCK) do
         haskey(OPEN_CONNECTIONS, conn) || return false
         delete!(OPEN_CONNECTIONS, conn)
+        unregister_owned(e, conn)
         return true
     end
-    owned && ccall(engine().close_conn, Cvoid, (Ptr{Cvoid},), conn)
+    owned && ccall(e.close_conn, Cvoid, (Ptr{Cvoid},), conn)
     return owned
 end
