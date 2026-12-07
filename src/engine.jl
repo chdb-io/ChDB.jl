@@ -13,9 +13,26 @@ struct Engine
     destroy_query_result::Ptr{Cvoid}
     # C_NULL on engines that predate them.
     result_column_count::Ptr{Cvoid}
+    result_column_name::Ptr{Cvoid}
     result_column_type::Ptr{Cvoid}
     version::Ptr{Cvoid}
     shutdown::Ptr{Cvoid}
+    # Host Columns (26.11.2-rc.5): tables from Julia's memory, results as column views.
+    register_table::Ptr{Cvoid}
+    unregister_table::Ptr{Cvoid}
+    query_columns_n::Ptr{Cvoid}
+    result_chunk_count::Ptr{Cvoid}
+    result_column::Ptr{Cvoid}
+    column_layout::Ptr{Cvoid}
+    column_type::Ptr{Cvoid}
+    column_row_count::Ptr{Cvoid}
+    column_value_width::Ptr{Cvoid}
+    column_values::Ptr{Cvoid}
+    column_offsets::Ptr{Cvoid}
+    column_null_map::Ptr{Cvoid}
+    column_child_count::Ptr{Cvoid}
+    column_child::Ptr{Cvoid}
+    column_child_name::Ptr{Cvoid}
 end
 
 const ENGINE = Ref{Union{Engine, Nothing}}(nothing)
@@ -60,9 +77,25 @@ function load_engine(path)
         required(:chdb_result_error),
         required(:chdb_destroy_query_result),
         optional(:chdb_result_column_count),
+        optional(:chdb_result_column_name),
         optional(:chdb_result_column_type),
         optional(:chdb_version),
         optional(:chdb_shutdown),
+        optional(:chdb_register_table),
+        optional(:chdb_unregister_table),
+        optional(:chdb_query_columns_n),
+        optional(:chdb_result_chunk_count),
+        optional(:chdb_result_column),
+        optional(:chdb_column_layout),
+        optional(:chdb_column_type),
+        optional(:chdb_column_row_count),
+        optional(:chdb_column_value_width),
+        optional(:chdb_column_values),
+        optional(:chdb_column_offsets),
+        optional(:chdb_column_null_map),
+        optional(:chdb_column_child_count),
+        optional(:chdb_column_child),
+        optional(:chdb_column_child_name),
     )
     # Julia uses SIGSEGV for GC safepoints and handles SIGINT itself: keep chDB
     # from installing its own handlers over them.
@@ -73,6 +106,17 @@ function load_engine(path)
     # so that none of them runs while the process tears down.
     atexit(shutdown)
     return e
+end
+
+# Data frames go to and from the engine through its Host Columns entry points.
+function require_host_columns(e::Engine)
+    fields = (:result_column_count, :result_column_name, :result_column_type, :register_table, :unregister_table,
+        :query_columns_n, :result_chunk_count, :result_column, :column_layout, :column_type, :column_row_count,
+        :column_value_width, :column_values, :column_offsets, :column_null_map, :column_child_count, :column_child,
+        :column_child_name)
+    all(f -> getfield(e, f) != C_NULL, fields) ||
+        throw(ChDBError("this chDB engine cannot exchange tables; it is older than 26.11.2-rc.5"))
+    return
 end
 
 """
