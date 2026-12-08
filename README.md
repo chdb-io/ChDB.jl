@@ -69,19 +69,41 @@ session = ChDB.default_session()
 df = DataFrame(DBInterface.execute(session, "SELECT number, toString(number) AS s, now() AS t FROM numbers(3)"))
 ```
 
-The engine writes the result as Arrow data, which Arrow.jl reads. Each column gets a Julia type:
+The engine keeps the result as ClickHouse columns, and each one is copied into a Julia vector of its
+type:
 
 - Integers keep their type; Int256 and UInt256 become `BigInt`.
 - Floats keep their type, and decimals become `Float64`.
 - String, FixedString and Enum values become `String`; an Enum value becomes its label.
 - Date becomes `Date`. DateTime and DateTime64 become `DateTime` in UTC, to the millisecond.
 - UUID becomes `UUID`, and IPv4 and IPv6 become `Sockets.IPv4` and `Sockets.IPv6`.
-- Arrays, tuples and maps become vectors, named tuples and `Dict`s.
-- `Nullable` columns allow `missing`.
+- Arrays, tuples and maps become vectors, named tuples or tuples, and `Dict`s.
+- `Nullable` columns allow `missing`. Types such as JSON come as their text.
 
 Sessions turn off ClickHouse's Arrow output compression (`output_format_arrow_compression_method`), since
 compressing data that stays in the process only costs time and memory. `query(sql; format = "ArrowStream")`
 therefore returns uncompressed Arrow too; `SET` the setting on a session to change it.
+
+## Query tables and data frames
+
+`ChDB.register` makes a Tables.jl table, such as a `DataFrame`, a table of the session, which SQL reads by name,
+and `ChDB.unregister` drops it:
+
+```julia
+using ChDB, DBInterface, DataFrames
+
+ChDB.register("cars", DataFrame(cyl = [4, 6, 4], mpg = [30.0, 20.0, 28.0]))
+DataFrame(DBInterface.execute(ChDB.default_session(), "SELECT cyl, avg(mpg) AS mpg FROM cars GROUP BY cyl"))
+ChDB.unregister("cars")
+```
+
+The columns are copied once, when the table is registered, into memory the engine reads in place, on several
+threads, as often as needed. Integers, floats and `Bool` keep their type, strings become String, pooled and
+categorical strings `LowCardinality(String)`, `Date` Date32 and `DateTime` `DateTime64(3, 'UTC')`. Columns that
+allow `missing` become `Nullable`. The table belongs to its session: other sessions do not see it, and closing the
+session drops it.
+
+Results and registered tables go through the engine's Host Columns interface, new in chDB 26.11.2-rc.5.
 
 ## Development
 

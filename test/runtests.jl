@@ -1,7 +1,9 @@
+using CategoricalArrays
 using ChDB
 using DataFrames
 using Dates
 using DBInterface
+using PooledArrays
 using Sockets
 using Tables
 using Test
@@ -72,7 +74,7 @@ using UUIDs
         @test df.d == [Date(2024, 3, 1)]
         @test df.d32 == [Date(1900, 1, 1)]
 
-        # Types the Arrow data alone cannot tell, decided by the ClickHouse types.
+        # Types that need the ClickHouse type to read.
         df = DataFrame(DBInterface.execute(session, """
             SELECT toDateTime('2024-01-02 03:04:05', 'Asia/Shanghai') AS dt,
                    toDateTime64('2024-01-02 03:04:05.123', 3, 'UTC') AS dt64,
@@ -99,7 +101,7 @@ using UUIDs
         @test df.m[1] == Dict("k" => 7)
         @test collect(df.dates[1]) == [Date(2024, 1, 1)]
 
-        # Many Arrow batches, and an empty result that keeps its columns.
+        # Many chunks, and an empty result that keeps its columns.
         df = DataFrame(DBInterface.execute(session, "SELECT number, toString(number) AS s FROM numbers(25000) SETTINGS max_block_size = 1000"))
         @test nrow(df) == 25000 && df.s[end] == "24999" && df.number == 0:24999
         df = DataFrame(DBInterface.execute(session, "SELECT number, toString(number) AS s FROM numbers(3) WHERE 0"))
@@ -117,6 +119,94 @@ using UUIDs
         @test isopen(s) && s.temporary
         DBInterface.close!(s)
         @test !isopen(s)
+    end
+
+    @testset "more result types" begin
+        session = ChDB.default_session()
+        df = DataFrame(DBInterface.execute(session, """
+            SELECT toUInt64(18446744073709551615) AS u64, toDecimal128(-1.5, 3) AS d128, NULL AS nothing,
+                   [NULL, 'x'] AS an, CAST((1, 'v'), 'Tuple(k UInt8, w String)') AS nt, '{"a":1}'::JSON AS j"""))
+        @test df.u64 == [typemax(UInt64)]
+        @test df.d128 ≈ [-1.5]
+        @test isequal(df.nothing, [missing])
+        @test isequal(df.an[1], [missing, "x"])
+        @test df.nt[1] == (k = 0x01, w = "v")
+        # A type without a layout of its own comes as its text.
+        @test df.j == ["{\"a\":1}"]
+        df = DataFrame(DBInterface.execute(session, "CREATE TABLE IF NOT EXISTS ddl_t (x UInt8) ENGINE = Memory"))
+        @test size(df) == (0, 0)
+        query(session, "DROP TABLE ddl_t")
+    end
+
+    @testset "register" begin
+        session = ChDB.default_session()
+        rows(sql) = DataFrame(DBInterface.execute(session, sql))
+        df = DataFrame(i = [1, missing, 3], f = [1.5, 2.5, -0.0], b = [true, missing, false], u8 = UInt8[1, 2, 255],
+            s = ["a", missing, "café 中文"], d = [Date(2024, 3, 1), missing, Date(1900, 1, 1)],
+            t = [DateTime(2024, 1, 2, 3, 4, 5, 678), missing, DateTime(1970)],
+            p = PooledArray(["x", "y", "x"]), c = categorical(["u", missing, "v"]), n = [missing, missing, missing])
+        ChDB.register("reg_types", df)
+        described = split(query(session, "DESCRIBE reg_types"; format = "TSVRaw"), '\n'; keepempty = false)
+        types = [join(split(line, '\t')[1:2], '\t') for line in described]
+        @test types == ["i\tNullable(Int64)", "f\tFloat64", "b\tNullable(Bool)", "u8\tUInt8", "s\tNullable(String)",
+            "d\tNullable(Date32)", "t\tNullable(DateTime64(3, 'UTC'))", "p\tLowCardinality(String)",
+            "c\tLowCardinality(Nullable(String))", "n\tNullable(Nothing)"]
+        out = rows("SELECT * FROM reg_types")
+        for name in ["i", "f", "b", "u8", "s", "d", "t", "n"]
+            @test isequal(out[!, name], df[!, name])
+        end
+        @test out.p == ["x", "y", "x"]
+        @test isequal(out.c, ["u", missing, "v"])
+
+        # Queries read a registered table any number of times, also twice in one query.
+        @test query(session, "SELECT sum(u8) FROM reg_types") == "258\n"
+        @test query(session, "SELECT sum(u8) FROM reg_types") == "258\n"
+        @test query(session, "SELECT count() FROM reg_types AS a JOIN reg_types AS b ON a.u8 = b.u8") == "3\n"
+
+        # The table is copied when it is registered.
+        df.u8[1] = 100
+        @test query(session, "SELECT sum(u8) FROM reg_types") == "258\n"
+        ChDB.unregister("reg_types")
+        @test_throws ChDBError query(session, "SELECT * FROM reg_types")
+        ChDB.unregister("reg_types")  # not registered: nothing to do
+
+        # Many rows read on several threads, row tables and an empty table.
+        ChDB.register("reg_big", DataFrame(x = 1:2_500_000, s = string.(1:2_500_000)))
+        @test query(session, "SELECT count(), sum(x), max(length(s)) FROM reg_big") == "2500000,3125001250000,7\n"
+        @test rows("SELECT x FROM reg_big ORDER BY x").x == 1:2_500_000
+        ChDB.register(session, "reg_rows", [(a = 1, b = "x"), (a = 2, b = "y")])
+        @test query(session, "SELECT sum(a), max(b) FROM reg_rows") == "3,\"y\"\n"
+        ChDB.register("reg_empty", DataFrame(x = Int[], s = String[]))
+        @test query(session, "SELECT count() FROM reg_empty") == "0\n"
+        foreach(ChDB.unregister, ["reg_big", "reg_rows", "reg_empty"])
+
+        # Names, overwrite, SQL's DROP and invalid tables.
+        ChDB.register("reg_name", DataFrame(x = [1]))
+        @test_throws ChDBError ChDB.register("reg_name", DataFrame(x = [2]))
+        ChDB.register("reg_name", DataFrame(x = [3]); overwrite = true)
+        @test query(session, "SELECT x FROM reg_name") == "3\n"
+        query(session, "DROP TABLE reg_name")
+        ChDB.unregister("reg_name")
+        @test_throws ArgumentError ChDB.register("reg_bad", DataFrame(z = [1 + 2im]))
+        @test_throws ArgumentError ChDB.register("reg_bad", DataFrame())
+        @test_throws ArgumentError ChDB.register("reg_bad", 42)
+    end
+
+    @testset "register and sessions" begin
+        ChDB.close_default_session()
+        dir = mktempdir()
+        a = Session(dir)
+        b = Session(dir)
+        ChDB.register(a, "reg_mine", DataFrame(x = [1, 2]))
+        @test query(a, "SELECT sum(x) FROM reg_mine") == "3\n"
+        # A table belongs to its session.
+        @test_throws ChDBError query(b, "SELECT sum(x) FROM reg_mine")
+        ChDB.register(b, "reg_mine", DataFrame(x = [10]))
+        close(a)
+        @test query(b, "SELECT sum(x) FROM reg_mine") == "10\n"
+        @test_throws ChDBError ChDB.register(a, "reg_other", DataFrame(x = [1]))
+        finalize(b)  # what the garbage collector does
+        @test !isopen(b)
     end
 
     @testset "sessions" begin

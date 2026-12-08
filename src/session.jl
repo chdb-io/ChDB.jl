@@ -30,9 +30,11 @@ mutable struct Session
     path::Union{String, Nothing}  # nothing: in memory
     temporary::Bool
     lock::ReentrantLock
+    # Tables registered with ChDB.register: the memory chDB reads, kept until they are dropped.
+    tables::Dict{String, Any}
 
     function Session(conn::Ptr{Cvoid}, path::Union{String, Nothing}, temporary::Bool)
-        return finalizer(finalize_session, new(conn, path, temporary, ReentrantLock()))
+        return finalizer(finalize_session, new(conn, path, temporary, ReentrantLock(), Dict{String, Any}()))
     end
 end
 
@@ -51,8 +53,8 @@ end
 function connect(dir::Union{String, Nothing}, temporary::Bool)
     e = engine()
     STOPPED[] && throw(ChDBError("the chDB engine has been shut down"))
-    # Results reach Julia within the process, so Arrow output (DBInterface.execute
-    # reads ArrowStream) is not compressed: lz4 only costs time and memory here.
+    # Results stay in the process, so Arrow output (query(sql; format = "ArrowStream"))
+    # is not compressed: lz4 only costs time and memory here.
     argv = ["clickhouse", "--output_format_arrow_compression_method=none"]
     dir === nothing || push!(argv, "--path=$dir")
     conn = ccall(e.connect, Ptr{Cvoid}, (Cint, Ptr{Cstring}), length(argv), argv)
@@ -81,7 +83,9 @@ function Base.close(s::Session)
         s.conn == C_NULL && return
         conn = s.conn
         s.conn = C_NULL
+        # Closing the connection drops the tables registered on it.
         close_connection(conn)
+        empty!(s.tables)
         s.temporary && rm(s.path; recursive = true, force = true)
     end
     remove_orphaned_directories()
@@ -158,14 +162,31 @@ end
 # Runs sql and hands the successful chDB result to f(engine, result), which must
 # copy what it needs: the result is destroyed when f returns.
 function run_query(f, s::Session, sql::AbstractString, format::AbstractString)
-    e = engine()
     sql = String(sql)
     format = String(format)
+    return with_result(f, s) do e, conn
+        ccall(e.query_n, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+            conn, sql, sizeof(sql), format, sizeof(format))
+    end
+end
+
+# run_query for a result kept as columns (chdb_query_columns_n).
+function run_columns_query(f, s::Session, sql::AbstractString)
+    require_host_columns(engine())
+    sql = String(sql)
+    return with_result(f, s) do e, conn
+        ccall(e.query_columns_n, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t), conn, sql, sizeof(sql))
+    end
+end
+
+# Holding the session's lock, gets a result from call(engine, chdb_connection) and hands
+# it to f unless it carries an error, which is thrown. The result is destroyed when f returns.
+# call comes first, for do-block syntax.
+function with_result(call, f, s::Session)
+    e = engine()
     return lock(s.lock) do
         is_open_connection(s.conn) || throw(ChDBError("the session is closed"))
-        conn = unsafe_load(Ptr{Ptr{Cvoid}}(s.conn))
-        result = ccall(e.query_n, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
-            conn, sql, sizeof(sql), format, sizeof(format))
+        result = call(e, unsafe_load(Ptr{Ptr{Cvoid}}(s.conn)))
         result == C_NULL && throw(ChDBError("chDB returned no result"))
         try
             error = ccall(e.result_error, Cstring, (Ptr{Cvoid},), result)
